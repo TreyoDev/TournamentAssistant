@@ -66,7 +66,7 @@ namespace TournamentAssistant.Behaviors
 
                 var accuracy = _scoreController.immediateMaxPossibleModifiedScore > 0 ? (double)_scoreController.modifiedScore / _scoreController.immediateMaxPossibleModifiedScore : 0;
 
-                _score.UserGuid = Client.StateManager.GetSelfGuid();
+                _score.UserGuid = Client.SongPlayer?.Guid ?? Client.StateManager.GetSelfGuid();
                 _score.Timestamp = new Timestamp(System.DateTime.UtcNow);
                 _score.SongStartTime = _songStartTime;
                 _score.Score = _scoreController.multipliedScore;
@@ -84,6 +84,7 @@ namespace TournamentAssistant.Behaviors
                     // with score updates. This update will only go out to other
                     // players in the current match and the other associated users.
                     // copy before sending on background thread
+                    if (Match == null) UpdateAudience(); // no match to tell us who joined: look each time
                     _scoreSender.Enqueue(audience, CopyScore(_score));
                     // Logger.Warning($"Score sent to: ({string.Join(",", audience)})");
 
@@ -139,7 +140,7 @@ namespace TournamentAssistant.Behaviors
             yield return AntiPause.WaitCanPause();
 
             _songStartTime = new Timestamp(System.DateTime.UtcNow);
-            _score.UserGuid = Client.StateManager.GetSelfGuid();
+            _score.UserGuid = Client.SongPlayer?.Guid ?? Client.StateManager.GetSelfGuid();
             _score.Timestamp = _songStartTime;
             _score.SongStartTime = _songStartTime;
             _scoreSender.Enqueue(audience, CopyScore(_score));
@@ -198,13 +199,19 @@ namespace TournamentAssistant.Behaviors
 
         private void UpdateAudience()
         {
-            audience = Match.AssociatedUsers.Where(x => Client.StateManager.GetUser(Tournament.Guid, x)?.ClientType != User.ClientTypes.Player).ToArray();
+            // Everyone in the match who is not a player. With no match known (or one we were dropped from by a
+            // reconnect), everyone in the tournament who is not a player: a coordinator must still see the score
+            var self = Client.StateManager.GetSelfGuid();
+            var inMatch = Match != null && (Match.AssociatedUsers.Contains(self) || Match.AssociatedUsers.Contains(Client.SongPlayer?.Guid));
+            audience = inMatch
+                ? Match.AssociatedUsers.Where(x => Client.StateManager.GetUser(Tournament.Guid, x)?.ClientType != User.ClientTypes.Player).ToArray()
+                : Client.StateManager.GetUsers(Tournament.Guid).Where(x => x.ClientType != User.ClientTypes.Player).Select(x => x.Guid).ToArray();
             // Logger.Info($"Updating audience for match: {Match.Guid} (${string.Join(",", audience)})");
         }
 
         private Task Client_MatchInfoUpdated(Match match)
         {
-            if (match.Guid == Match.Guid)
+            if (Match != null && match.Guid == Match.Guid)
             {
                 Match = match;
                 UpdateAudience();

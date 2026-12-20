@@ -53,6 +53,17 @@ namespace TournamentAssistantShared
         public string Endpoint { get; private set; }
         public int Port { get; private set; }
 
+        // What this client signs in with, so a second client (a tournament on another server) can sign in the same way
+        public string AuthToken => _authToken;
+        public string[] PluginList => _pluginList;
+
+        // True once Shutdown() was called on purpose: a connection that ends after that was not lost
+        protected bool ShutdownRequested { get; private set; }
+
+        // While a lost connection is being brought back, the connect events are kept from the UI (it would
+        // go back to the tournament list)
+        protected bool SuppressConnectEvents { get; set; }
+
         public void SetAuthToken(string authToken)
         {
             _authToken = authToken;
@@ -68,6 +79,7 @@ namespace TournamentAssistantShared
         {
             // Don't heartbeat while connecting
             _heartbeatTimer.Stop();
+            ShutdownRequested = false;
 
             var promise = new TaskCompletionSource<Response>();
             Func<Task> onConnectedToServer = null;
@@ -174,10 +186,13 @@ namespace TournamentAssistantShared
                 }
                 catch (Exception e)
                 {
-                    // Logger.Debug("HEARTBEAT FAILED");
+                    // The connection is gone. Closing it makes the read loop report the disconnect (once),
+                    // and whoever owns the client decides what to do. This used to open a new, bare connection
+                    // here: connected again as far as anything could tell, but in no tournament
                     Logger.Debug(e.ToString());
-
-                    await Connect();
+                    _heartbeatTimer.Stop();
+                    client?.Shutdown();
+                    await Task.CompletedTask;
                 }
             }
             Task.Run(timerAction);
@@ -185,6 +200,7 @@ namespace TournamentAssistantShared
 
         public void Shutdown()
         {
+            ShutdownRequested = true;
             client?.Shutdown();
             _heartbeatTimer.Stop();
 
@@ -213,6 +229,17 @@ namespace TournamentAssistantShared
             }
 
             return response[0].response;
+        }
+
+        public Task SendSongFinished(Push.SongFinished result)
+        {
+            return SendToServer(new Packet
+            {
+                Push = new Push
+                {
+                    song_finished = result
+                }
+            });
         }
 
         public Task SendSongFinished(string tournamentId, string matchId, User player, string levelId, int difficulty, Characteristic characteristic, Push.SongFinished.CompletionType type, int score, int misses, int badCuts, int goodCuts, float endTime, int maxScore, double accuracy)
@@ -632,12 +659,19 @@ namespace TournamentAssistantShared
 
         private async Task Client_ServerFailedToConnect()
         {
+            if (SuppressConnectEvents) return;
             if (FailedToConnectToServer != null) await FailedToConnectToServer.Invoke(null);
         }
 
-        private async Task Client_ServerDisconnected()
+        protected virtual async Task Client_ServerDisconnected()
         {
             Logger.Debug("SystemClient: Server disconnected!");
+            _heartbeatTimer.Stop();
+            await RaiseServerDisconnected();
+        }
+
+        protected async Task RaiseServerDisconnected()
+        {
             if (ServerDisconnected != null) await ServerDisconnected.Invoke();
         }
 
@@ -700,7 +734,11 @@ namespace TournamentAssistantShared
                 if (response.DetailsCase == Response.DetailsOneofCase.connect)
                 {
                     var connectResponse = response.connect;
-                    if (response.Type == Response.ResponseType.Success)
+                    if (SuppressConnectEvents)
+                    {
+                        // Reconnecting: whoever called Connect() gets the answer, the UI is left where it is
+                    }
+                    else if (response.Type == Response.ResponseType.Success)
                     {
                         if (ConnectedToServer != null) await ConnectedToServer.Invoke(connectResponse);
                     }

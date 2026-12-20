@@ -1,6 +1,7 @@
 ﻿using IPA.Utilities.Async;
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using TournamentAssistant.Behaviors;
 using TournamentAssistant.Interop;
@@ -24,8 +25,291 @@ namespace TournamentAssistant
         public event Func<BeatmapLevel, Task> DownloadedSong;
         public event Func<BeatmapKey, GameplayModifiers, PlayerSpecificSettings, OverrideEnvironmentSettings, ColorScheme, bool, bool, bool, bool, int, Task> PlaySong;
 
+        // ---- Keeping a player in the tournament when the connection is lost ----
+
+        // Raised after a lost connection was brought back and the tournament joined again. Our user has a new
+        // id by then and the server has taken the old one out of its match
+        public event Func<Task> Rejoined;
+
+        // Makes a fresh sign-in token (they expire), set by whoever created the client
+        public Func<string> TokenSource { get; set; }
+
+        // True while the tournament room is open (as opposed to the tournament list or a qualifier)
+        public bool InRoom { get; set; }
+
+        // Who we were and which match we were in when the coordinator started the song. The result and the live
+        // scores go out under these: a reconnect mid-song gives us a new id the coordinator has never seen
+        public User SongPlayer { get; set; }
+        public string SongMatch { get; set; }
+
+        public bool Reconnecting => _reconnecting == 1;
+
+        private int _reconnecting;
+        private Push.SongFinished _lastResult;
+        private DateTime _lastResultSentAt;
+
+        // ---- Talking to a coordinator that knows this build ----
+        //
+        // Such a coordinator sends short text commands inside a prompt request titled ControlTitle. They are
+        // answered here and never shown. It only sends them to games whose mod list names this build, so the
+        // stock plugin never sees one; a stock coordinator never sends any, and nothing below changes then.
+        //
+        //   hello               -> our build. From then on results in this tournament are confirmed
+        //   ack <level> <score> -> ok. That result has arrived and is not sent again
+        //   ready? <level>      -> ready, or wait:<why>. Whether a song started now would start at once
+        public const string ControlTitle = "msu:ctl";
+
+        // The tournament in which a coordinator said it confirms results
+        private string _confirmingTournament;
+        private Push.SongFinished _confirmedResult;
+
+        // The map the coordinator last had us load
+        public string LoadedLevelId { get; private set; }
+
+        private const int ResendUnconfirmedEverySeconds = 3;
+        private const int MaxResultSends = 20;
+
+        private const int ReconnectForSeconds = 180;
+        private const int DeliverResultForSeconds = 180;
+
+        protected override async Task Client_ServerDisconnected()
+        {
+            // Not in a tournament, or closed on purpose: nothing to hold on to
+            if (ShutdownRequested || string.IsNullOrEmpty(SelectedTournament))
+            {
+                await base.Client_ServerDisconnected();
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _reconnecting, 1) == 1) return;
+
+            var back = false;
+            try
+            {
+                Logger.Warning("Lost the connection to the server, reconnecting...");
+                SuppressConnectEvents = true;
+
+                var previous = StateManager.GetUser(SelectedTournament, StateManager.GetSelfGuid());
+                var giveUpAt = DateTime.UtcNow.AddSeconds(ReconnectForSeconds);
+
+                for (var attempt = 1; DateTime.UtcNow < giveUpAt && !ShutdownRequested; attempt++)
+                {
+                    try
+                    {
+                        var token = TokenSource?.Invoke();
+                        if (!string.IsNullOrEmpty(token)) SetAuthToken(token);
+
+                        var connect = await Connect();
+                        if (ShutdownRequested) break;
+
+                        if (connect.Type == Response.ResponseType.Success)
+                        {
+                            var join = await JoinTournament(SelectedTournament);
+                            if (join.Type == Response.ResponseType.Success)
+                            {
+                                back = true;
+                                break;
+                            }
+
+                            Logger.Warning($"Reconnected, but could not join the tournament again: {join.join?.Message}");
+                            client?.Shutdown();
+                            break; // the tournament is gone or we may not join it: trying again changes nothing
+                        }
+                        else if (connect.connect?.Reason == Response.Connect.ConnectFailReason.IncorrectVersion)
+                        {
+                            client?.Shutdown();
+                            break;
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        Logger.Debug($"Reconnect attempt {attempt} failed: {e.Message}");
+                    }
+
+                    await Task.Delay(Math.Min(attempt * 1000, 5000));
+                }
+
+                if (back && !ShutdownRequested)
+                {
+                    Logger.Success("Reconnected and back in the tournament");
+
+                    // Say where we are again: the server knows us as a new user
+                    try
+                    {
+                        var me = StateManager.GetUser(SelectedTournament, StateManager.GetSelfGuid());
+                        if (me != null)
+                        {
+                            if (previous != null) me.TeamId = previous.TeamId;
+                            me.PlayState = !Plugin.IsInMenu() ? User.PlayStates.InGame
+                                : InRoom ? User.PlayStates.WaitingForCoordinator
+                                : User.PlayStates.InMenu;
+                            await UpdateUser(SelectedTournament, me);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        Logger.Error($"Could not report our state after reconnecting: {e.Message}");
+                    }
+
+                    // A result written to a connection that died right after may never have arrived
+                    var last = _lastResult;
+                    // (with a coordinator that confirms results the sender below is still at it and sees to this)
+                    if (last != null && !ResultsAreConfirmed(last) && (DateTime.UtcNow - _lastResultSentAt).TotalSeconds < 20)
+                    {
+                        Logger.Warning("Sending the last song result again after the reconnect");
+                        QueueSongFinished(last);
+                    }
+                }
+            }
+            finally
+            {
+                SuppressConnectEvents = false;
+                Interlocked.Exchange(ref _reconnecting, 0);
+            }
+
+            if (back)
+            {
+                try
+                {
+                    if (Rejoined != null) await Rejoined.Invoke();
+                }
+                catch (Exception e)
+                {
+                    Logger.Error($"Rejoined handler failed: {e}");
+                }
+            }
+            else if (!ShutdownRequested)
+            {
+                Logger.Error("Could not get the connection back");
+                await RaiseServerDisconnected();
+            }
+        }
+
+        // Sends a song result and keeps trying until it has been written to a live connection.
+        // The result is what the whole match is for: it must not depend on the connection being up at the
+        // very moment the song ends
+        //
+        // Where a coordinator confirms results (see ControlTitle) "written" is not taken for "arrived": the
+        // result is sent again every few seconds until the coordinator says it has it
+        public void QueueSongFinished(Push.SongFinished result)
+        {
+            _lastResult = result;
+            Task.Run(async () =>
+            {
+                var giveUpAt = DateTime.UtcNow.AddSeconds(DeliverResultForSeconds);
+                var sends = 0;
+                var nextSendAt = DateTime.MinValue;
+
+                // (a newer result takes over: one song's result is not chased into the next song)
+                while (DateTime.UtcNow < giveUpAt && !ShutdownRequested && ReferenceEquals(_lastResult, result))
+                {
+                    if (ReferenceEquals(_confirmedResult, result))
+                    {
+                        Logger.Debug($"RESULT CONFIRMED: {result.Score}");
+                        return;
+                    }
+
+                    if (Connected && !Reconnecting && DateTime.UtcNow >= nextSendAt)
+                    {
+                        try
+                        {
+                            await SendSongFinished(result);
+                            sends++;
+                            _lastResultSentAt = DateTime.UtcNow;
+                            nextSendAt = DateTime.UtcNow.AddSeconds(ResendUnconfirmedEverySeconds);
+                            Logger.Debug($"RESULT SENT: {result.Score}{(sends > 1 ? $" (send {sends})" : "")}");
+
+                            // Nobody here confirms results: written to a live connection is all there is to know
+                            if (!ResultsAreConfirmed(result)) return;
+                            if (sends >= MaxResultSends) break;
+                        }
+                        catch (Exception e)
+                        {
+                            Logger.Warning($"Could not send the song result, trying again: {e.Message}");
+                        }
+                    }
+
+                    await Task.Delay(250);
+                }
+
+                if (ReferenceEquals(_lastResult, result) && !ReferenceEquals(_confirmedResult, result))
+                {
+                    Logger.Error(sends > 0
+                        ? $"The song result ({result.Score}) was sent {sends} times and never confirmed"
+                        : $"The song result ({result.Score}) was never delivered");
+                }
+            });
+        }
+
+        private bool ResultsAreConfirmed(Push.SongFinished result)
+        {
+            return !string.IsNullOrEmpty(_confirmingTournament) && _confirmingTournament == result.TournamentId;
+        }
+
+        private async Task HandleControl(string packetId, string from, string text)
+        {
+            var parts = (text ?? "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            var answer = "?";
+            try
+            {
+                switch (parts.Length > 0 ? parts[0] : "")
+                {
+                    case "hello":
+                        _confirmingTournament = SelectedTournament;
+                        answer = Plugin.MsuBuild;
+                        break;
+                    case "ack":
+                        var pending = _lastResult;
+                        if (pending != null && parts.Length >= 3
+                            && string.Equals(pending.Beatmap?.LevelId, parts[1], StringComparison.OrdinalIgnoreCase)
+                            && pending.Score.ToString() == parts[2])
+                        {
+                            _confirmedResult = pending;
+                            answer = "ok";
+                        }
+                        else answer = "unknown";
+                        break;
+                    case "ready?":
+                        answer = await ReadyFor(parts.Length >= 2 ? parts[1] : "");
+                        break;
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"Control message '{text}' failed: {e.Message}");
+                answer = "error";
+            }
+
+            await SendPromptResopnse(packetId, from, answer);
+        }
+
+        // Whether a song started this instant would start at once: the room is open, nothing else is on
+        // screen in place of the menu, and the map is in the level list
+        private Task<string> ReadyFor(string levelId)
+        {
+            return UnityMainThreadTaskScheduler.Factory.StartNew(() =>
+            {
+                if (!Plugin.IsInMenu()) return "wait:still in a song";
+                if (!InRoom) return "wait:the tournament room is not open";
+                if (Reconnecting) return "wait:reconnecting";
+                if (string.IsNullOrEmpty(levelId)) return "ready";
+                if (SongUtils.GetLevelById(levelId) == null) return "wait:the map is not in the song list";
+                if (!string.Equals(LoadedLevelId, levelId, StringComparison.OrdinalIgnoreCase)) return "wait:the map has not finished loading";
+                return "ready";
+            });
+        }
+
         protected override async Task Client_PacketReceived(Packet packet)
         {
+            // A coordinator's control message: answered here, never shown as a prompt
+            if (packet.packetCase == Packet.packetOneofCase.Request
+                && packet.Request.TypeCase == Request.TypeOneofCase.show_prompt
+                && packet.Request.show_prompt.MessageTitle == ControlTitle)
+            {
+                await HandleControl(packet.Id, packet.From, packet.Request.show_prompt.MessageText);
+                return;
+            }
+
             await base.Client_PacketReceived(packet);
 
             if (packet.packetCase == Packet.packetOneofCase.Command)
@@ -258,8 +542,12 @@ namespace TournamentAssistant
                         return;
                     }
 
+                    LoadedLevelId = null;
+
                     Action<BeatmapLevel> songDownloaded = (loadedLevel) =>
                     {
+                        LoadedLevelId = loadedLevel.levelID;
+
                         Task.Run(async () =>
                         {
                             // Send updated download status

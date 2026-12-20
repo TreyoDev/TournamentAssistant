@@ -178,9 +178,14 @@ namespace TournamentAssistant
             SceneManager.sceneUnloaded += SceneManager_sceneUnloaded;
         }
 
+        // This build's name. It goes out in the mod list as "TA-MSU/<build>": a coordinator that knows the
+        // build can tell who runs it, and only then uses what the stock plugin does not have (see PluginClient)
+        public const string MsuBuild = "1.5.0-msu2";
+        public const string MsuModPrefix = "TA-MSU/";
+
         public static string[] GetPluginList()
         {
-            return IPA.Loader.PluginManager.EnabledPlugins.Select(x => x.Id).ToArray();
+            return IPA.Loader.PluginManager.EnabledPlugins.Select(x => x.Id).Append(MsuModPrefix + MsuBuild).ToArray();
         }
 
         private void SceneManager_sceneLoaded(Scene scene, LoadSceneMode mode)
@@ -220,7 +225,9 @@ namespace TournamentAssistant
             _mainFlowCoordinator.DismissFlowCoordinator(_tournamentSelectionCoordinator);
         }
 
-        public static bool IsInMenu() => UnityMainThreadTaskScheduler.Factory.StartNew(() => SceneManager.GetActiveScene().name == "MainMenu").Result;
+        public static bool IsInMenu() => IPA.Utilities.UnityGame.OnMainThread
+            ? SceneManager.GetActiveScene().name == "MainMenu"
+            : UnityMainThreadTaskScheduler.Factory.StartNew(() => SceneManager.GetActiveScene().name == "MainMenu").Result;
 
         public void Dispose()
         {

@@ -17,6 +17,7 @@ namespace TournamentAssistantShared.Sockets
         private int port;
         private string endpoint;
         private ConnectedUser player;
+        private int _disconnectRaised; // the disconnect is reported once, whichever of the read loop and a failed write sees it first
 
         public bool Connected
         {
@@ -175,8 +176,9 @@ namespace TournamentAssistantShared.Sockets
             {
                 await player.sslStream.WriteAsync(data, 0, data.Length);
             }
-            catch (SocketException)
+            catch (Exception e) when (e is SocketException || e is IOException || e is ObjectDisposedException)
             {
+                // SslStream reports a dead socket as an IOException, not a SocketException
                 _ = ServerDisconnected_Internal();
 
                 throw; // Ancestor functions will handle this and likely reset the connection
@@ -190,6 +192,7 @@ namespace TournamentAssistantShared.Sockets
         private async Task ServerDisconnected_Internal()
         {
             Shutdown();
+            if (System.Threading.Interlocked.Exchange(ref _disconnectRaised, 1) == 1) return;
             if (ServerDisconnected != null) await ServerDisconnected.Invoke();
         }
 

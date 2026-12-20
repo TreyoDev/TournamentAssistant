@@ -167,7 +167,12 @@ namespace TournamentAssistant.UI.FlowCoordinators
                 SetBackButtonInteractivity(false);
                 PresentViewController(_splashScreen, immediately: true);
 
+                // The other server wants to know who we are just as much as the master does: without the
+                // sign-in the join there never comes back
                 client = new PluginClient(tournament.Server.Address, tournament.Server.Port);
+                client.SetPluginList(Client.PluginList);
+                client.SetAuthToken(Client.AuthToken);
+                client.TokenSource = Client.TokenSource;
 
                 Task.Run(async () =>
                 {

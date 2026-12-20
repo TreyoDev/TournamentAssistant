@@ -86,6 +86,8 @@ namespace TournamentAssistant.UI.FlowCoordinators
                 Client.DownloadedSong += LoadedSong;
                 Client.PlaySong += PlaySong;
                 Client.ShowPrompt += ShowPrompt;
+                Client.Rejoined += Rejoined;
+                Client.InRoom = true;
 
                 _splashScreen.StatusText = Plugin.GetLocalized("waiting_for_coordinator");
 
@@ -110,7 +112,50 @@ namespace TournamentAssistant.UI.FlowCoordinators
                 _didDisplayModifiersYet = false;
 
                 ProvideInitialViewControllers(_splashScreen);
+
+                // A coordinator can have put us in a match before this room was open (it sees us the moment we
+                // join the tournament). That MatchCreated came before we were listening, so pick the match up
+                // from the state: without it no live scores and no result are sent for the song
+                AdoptMatchFromState();
             }
+        }
+
+        // The match the state says we are in, if any
+        private Match FindOurMatch()
+        {
+            var self = Client.StateManager.GetSelfGuid();
+            if (string.IsNullOrEmpty(self)) return null;
+            return Client.StateManager.GetMatches(Client.SelectedTournament)?.LastOrDefault(x => x.AssociatedUsers.Contains(self));
+        }
+
+        private void AdoptMatchFromState()
+        {
+            try
+            {
+                var match = FindOurMatch();
+                if (match != null) _ = MatchCreated(match);
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"Could not look for our match: {e.Message}");
+            }
+        }
+
+        // The connection was lost and is back. The server took our old user out of its match, so that match is
+        // not ours anymore: the coordinator makes a new one with the user we are now
+        private async Task Rejoined()
+        {
+            if (!Plugin.IsInMenu()) return; // mid-song: the song goes on and reports under who we were
+
+            await UnityMainThreadTaskScheduler.Factory.StartNew(() =>
+            {
+                Match = null;
+                Client.CurrentMatch = null;
+                SetBackButtonInteractivity(true);
+                if (_songDetail && _songDetail.isInViewControllerHierarchy) DismissViewController(_songDetail, immediately: true);
+                _splashScreen.StatusText = Plugin.GetLocalized("waiting_for_coordinator");
+                AdoptMatchFromState();
+            });
         }
 
         private async Task ShowPrompt(string fromPacketId, string fromUserId, Request.ShowPrompt prompt)
@@ -191,6 +236,17 @@ namespace TournamentAssistant.UI.FlowCoordinators
             {
                 _promptTimer?.Dispose();
                 _promptTimer = null;
+
+                // A room that is closed must stop listening: the client outlives it, and a second room opened on
+                // the same client would otherwise have every song started (and every match taken) twice
+                Client.StateManager.MatchCreated -= MatchCreated;
+                Client.StateManager.MatchInfoUpdated -= MatchUpdated;
+                Client.StateManager.MatchDeleted -= MatchDeleted;
+                Client.DownloadedSong -= LoadedSong;
+                Client.PlaySong -= PlaySong;
+                Client.ShowPrompt -= ShowPrompt;
+                Client.Rejoined -= Rejoined;
+                Client.InRoom = false;
 
                 // However we're leaving (server lost, kicked out, match deleted), don't leave the
                 // menu's back button locked behind us
@@ -360,7 +416,14 @@ namespace TournamentAssistant.UI.FlowCoordinators
 
         protected async Task MatchCreated(Match match)
         {
-            if (match.AssociatedUsers.Contains(Client.StateManager.GetSelfGuid()) && Match == null)
+            // A new match with us in it replaces one that is gone from the state or no longer has us (a load that
+            // was cancelled, a reconnect): holding on to the dead one left the next song without live scores
+            var self = Client.StateManager.GetSelfGuid();
+            var current = Match;
+            var currentIsDead = current != null && !match.MatchEquals(current) &&
+                (!Client.StateManager.GetMatches(Client.SelectedTournament).ContainsMatch(current) || !current.AssociatedUsers.Contains(self));
+
+            if (match.AssociatedUsers.Contains(self) && (current == null || currentIsDead))
             {
                 Client.CurrentMatch = match.Guid;
                 Match = match;
@@ -380,6 +443,12 @@ namespace TournamentAssistant.UI.FlowCoordinators
 
         protected async Task MatchUpdated(Match match)
         {
+            // Added to a match that already existed
+            if (Match == null && match.AssociatedUsers.Contains(Client.StateManager.GetSelfGuid()))
+            {
+                await MatchCreated(match);
+            }
+
             if (match.MatchEquals(Match))
             {
                 Match = match;
@@ -424,6 +493,13 @@ namespace TournamentAssistant.UI.FlowCoordinators
                 Match = null;
                 Client.CurrentMatch = null;
                 RemoveSelfFromMatch();
+
+                // A coordinator that replaces a match (a load started over) makes the new one before the old
+                // one is deleted: its MatchCreated was ignored while we still held the old match. Take it now
+                if (FindOurMatch() != null)
+                {
+                    UnityMainThreadTaskScheduler.Factory.StartNew(AdoptMatchFromState);
+                }
             }
             return Task.CompletedTask;
         }
@@ -489,6 +565,20 @@ namespace TournamentAssistant.UI.FlowCoordinators
             Plugin.DisablePause = disablePause;
             Plugin.PreviousPlayState = User.PlayStates.WaitingForCoordinator;
 
+            // Who and where we are as the song starts: the result goes out under these whatever happens to the
+            // connection or the match while we play
+            if (Match == null) AdoptMatchFromState();
+
+            // Told to play while still on the way back from the last song (a restart): let the menu arrive first.
+            // Starting a level from inside a level is what took games down
+            for (var waited = 0; waited < 50 && !Plugin.IsInMenu(); waited++)
+            {
+                await Task.Delay(100);
+            }
+
+            Client.SongPlayer = Client.StateManager.GetUser(Client.SelectedTournament, Client.StateManager.GetSelfGuid());
+            Client.SongMatch = Match?.Guid ?? Client.CurrentMatch;
+
             await UnityMainThreadTaskScheduler.Factory.StartNew(() =>
             {
                 // If the player is still on the results screen, go ahead and boot them out
@@ -510,74 +600,125 @@ namespace TournamentAssistant.UI.FlowCoordinators
         public void SongFinished(StandardLevelScenesTransitionSetupDataSO standardLevelScenesTransitionSetupData, LevelCompletionResults results)
         {
             standardLevelScenesTransitionSetupData.didFinishEvent -= SongFinished;
-            Behaviors.ReplayStreamer.Complete(results);
-            Behaviors.ReplayRecorder.Complete(results);
 
             var map = standardLevelScenesTransitionSetupData.beatmapLevel;
             var key = standardLevelScenesTransitionSetupData.beatmapKey;
             var transformedMap = standardLevelScenesTransitionSetupData.transformedBeatmapData;
-            var localPlayer = _playerDataModel.playerData;
-            var localResults = localPlayer.GetOrCreatePlayerLevelStatsData(map.levelID, key.difficulty, key.beatmapCharacteristic);
-            var highScore = localResults.highScore < results.modifiedScore;
 
-            // Compute max possible modified score given provided data
-            var filterNoteTypesFromMaxScore = !MidPlayModifiers.NoteDisablingWasChangedMidPlay && (MidPlayModifiers.SongStartedWithoutBlueNotes ^ MidPlayModifiers.SongStartedWithoutRedNotes);
-            var maxPossibleMultipliedScore = SongUtils.ComputeMaxMultipliedScoreForBeatmap(transformedMap, filterNoteTypesFromMaxScore, MidPlayModifiers.SongStartedWithoutBlueNotes ? ColorType.ColorB : ColorType.ColorA);
-            var maxPossibleModifiedScore = _gameplayModifiersModelSO.MaxModifiedScoreForMaxMultipliedScore(maxPossibleMultipliedScore, _gameplayModifiersModelSO.CreateModifierParamsList(results.gameplayModifiers), 1f);
+            // The result goes out before anything else, and whatever else is true: the connection may be down
+            // this instant (it is sent when it is back), the match may be unknown to us or gone (the coordinator
+            // knows which song it started). Nothing below may stand between a played song and its score
+            var maxPossibleModifiedScore = 0;
+            try
+            {
+                var filterNoteTypesFromMaxScore = !MidPlayModifiers.NoteDisablingWasChangedMidPlay && (MidPlayModifiers.SongStartedWithoutBlueNotes ^ MidPlayModifiers.SongStartedWithoutRedNotes);
+                var maxPossibleMultipliedScore = SongUtils.ComputeMaxMultipliedScoreForBeatmap(transformedMap, filterNoteTypesFromMaxScore, MidPlayModifiers.SongStartedWithoutBlueNotes ? ColorType.ColorB : ColorType.ColorA);
+                maxPossibleModifiedScore = _gameplayModifiersModelSO.MaxModifiedScoreForMaxMultipliedScore(maxPossibleMultipliedScore, _gameplayModifiersModelSO.CreateModifierParamsList(results.gameplayModifiers), 1f);
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"Could not work out the max score: {e.Message}");
+            }
+
+            try
+            {
+                var player = Client.SongPlayer ?? Client.StateManager.GetUser(Client.SelectedTournament, Client.StateManager.GetSelfGuid());
+                var matchId = Client.SongMatch ?? Match?.Guid ?? Client.CurrentMatch ?? "";
+
+                var type = Push.SongFinished.CompletionType.Quit;
+                if (results.levelEndStateType == LevelCompletionResults.LevelEndStateType.Cleared) type = Push.SongFinished.CompletionType.Passed;
+                if (results.levelEndStateType == LevelCompletionResults.LevelEndStateType.Failed) type = Push.SongFinished.CompletionType.Failed;
+                if (results.levelEndAction == LevelCompletionResults.LevelEndAction.Quit) type = Push.SongFinished.CompletionType.Quit;
+
+                Logger.Debug($"SENDING RESULTS: {results.modifiedScore}");
+
+                Client.QueueSongFinished(new Push.SongFinished
+                {
+                    Player = player,
+                    Beatmap = new Beatmap
+                    {
+                        LevelId = map.levelID,
+                        Difficulty = (int)key.difficulty,
+                        Characteristic = new Characteristic
+                        {
+                            SerializedName = key.beatmapCharacteristic.serializedName,
+                            Difficulties = map.GetDifficulties(key.beatmapCharacteristic).Select(x => (int)x).ToArray()
+                        }
+                    },
+                    Type = type,
+                    Score = results.modifiedScore,
+                    Misses = results.missedCount,
+                    BadCuts = results.badCutsCount,
+                    GoodCuts = results.goodCutsCount,
+                    EndTime = results.endSongTime,
+                    TournamentId = Client.SelectedTournament,
+                    MatchId = matchId,
+                    MaxScore = maxPossibleModifiedScore,
+                    Accuracy = maxPossibleModifiedScore > 0 ? results.modifiedScore / (double)maxPossibleModifiedScore : 0
+                });
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"Could not send the song result: {e}");
+            }
+
+            Client.SongPlayer = null;
+            Client.SongMatch = null;
+
+            // Everything after this is tidying up and the results screen
+            try
+            {
+                Behaviors.ReplayStreamer.Complete(results);
+                Behaviors.ReplayRecorder.Complete(results);
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"Could not finish the replay: {e.Message}");
+            }
 
             // Not really necessary to clean up, but nice to do
             MidPlayModifiers.SongStartedWithoutBlueNotes = false;
             MidPlayModifiers.SongStartedWithoutRedNotes = false;
             MidPlayModifiers.NoteDisablingWasChangedMidPlay = false;
 
-            // Disable HMD Only if it was enabled (or even if not. Doesn't matter to me)
-            var customNotes = IPA.Loader.PluginManager.GetPluginFromId("CustomNotes");
-            if (customNotes != null)
+            try
             {
-                DisableHMDOnly();
-            }
-
-            // The match can be deleted while we're playing. There's nothing to report the score to then
-            if (Client.Connected && Match == null)
-            {
-                SwitchToWaitingForCoordinatorMode();
-            }
-
-            // Send final score to server
-            else if (Client.Connected)
-            {
-                Logger.Debug($"SENDING RESULTS: {results.modifiedScore}");
-
-                var player = Client.StateManager.GetUser(Client.SelectedTournament, Client.StateManager.GetSelfGuid());
-
-                var characteristic = new Characteristic
+                // Disable HMD Only if it was enabled (or even if not. Doesn't matter to me)
+                var customNotes = IPA.Loader.PluginManager.GetPluginFromId("CustomNotes");
+                if (customNotes != null)
                 {
-                    SerializedName = key.beatmapCharacteristic.serializedName,
-                    Difficulties = map.GetDifficulties(key.beatmapCharacteristic).Select(x => (int)x).ToArray()
-                };
+                    DisableHMDOnly();
+                }
 
-                var type = Push.SongFinished.CompletionType.Quit;
-
-                if (results.levelEndStateType == LevelCompletionResults.LevelEndStateType.Cleared) type = Push.SongFinished.CompletionType.Passed;
-                if (results.levelEndStateType == LevelCompletionResults.LevelEndStateType.Failed) type = Push.SongFinished.CompletionType.Failed;
-                if (results.levelEndAction == LevelCompletionResults.LevelEndAction.Quit) type = Push.SongFinished.CompletionType.Quit;
-
-                Client.SendSongFinished(Client.SelectedTournament, Match.Guid, player, map.levelID, (int)key.difficulty, characteristic, type, results.modifiedScore, results.missedCount, results.badCutsCount, results.goodCutsCount, results.endSongTime, maxPossibleModifiedScore, maxPossibleModifiedScore > 0 ? results.modifiedScore / (double)maxPossibleModifiedScore : 0);
+                // The match we held was replaced while we played (a reconnect): take the one we are in now
+                if (Match != null && !Client.StateManager.GetMatches(Client.SelectedTournament).ContainsMatch(Match))
+                {
+                    var now = FindOurMatch();
+                    Match = now;
+                    Client.CurrentMatch = now?.Guid;
+                }
 
                 if (results.levelEndStateType != LevelCompletionResults.LevelEndStateType.Incomplete)
                 {
+                    var localResults = _playerDataModel.playerData.GetOrCreatePlayerLevelStatsData(map.levelID, key.difficulty, key.beatmapCharacteristic);
+                    var highScore = localResults.highScore < results.modifiedScore;
+
                     _menuLightsManager.SetColorPreset(_scoreLights, true);
                     _resultsViewController.Init(results, transformedMap, key, map, false, highScore);
                     _resultsViewController.GetField<Button>("_restartButton").gameObject.SetActive(false);
                     _resultsViewController.GetField<Button>("_continueButton").gameObject.SetActive(false);
+                    _resultsViewController.continueButtonPressedEvent -= ResultsViewController_continueButtonPressedEvent;
                     _resultsViewController.continueButtonPressedEvent += ResultsViewController_continueButtonPressedEvent;
                     PresentViewController(_resultsViewController, immediately: true);
                 }
-                else
+                else if (Match == null)
                 {
-                    // TODO: Can we kick them all the way out? Does it do that already?
-                    // SwitchToWaitingForCoordinatorMode();
+                    SwitchToWaitingForCoordinatorMode();
                 }
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"Could not show the results: {e}");
             }
         }
 
@@ -596,7 +737,7 @@ namespace TournamentAssistant.UI.FlowCoordinators
             DismissViewController(_resultsViewController, ViewController.AnimationDirection.Horizontal, finishedCallback: () =>
             {
                 // If the match was destroyed while the player was in game, go back to waiting for cooridnator mode
-                if (!Client.StateManager.GetMatches(Client.SelectedTournament).ContainsMatch(Match))
+                if (Match == null || !Client.StateManager.GetMatches(Client.SelectedTournament).ContainsMatch(Match))
                 {
                     SwitchToWaitingForCoordinatorMode();
                 }

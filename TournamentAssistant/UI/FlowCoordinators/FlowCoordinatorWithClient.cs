@@ -75,7 +75,8 @@ namespace TournamentAssistant.UI.FlowCoordinators
         {
             if (scene.name == "GameCore")
             {
-                if ((Client?.Connected ?? false) && Client.SelectedTournament != null)
+                // (a client that is reconnecting this instant still gets its monitors: they send once it is back)
+                if (((Client?.Connected ?? false) || (Client?.Reconnecting ?? false)) && Client.SelectedTournament != null)
                 {
                     var tournament = Client.StateManager.GetTournament(Client.SelectedTournament);
                     if (tournament?.Settings?.EnableReplayStreaming == true && ReplayStreamer.Instance == null)
@@ -103,15 +104,19 @@ namespace TournamentAssistant.UI.FlowCoordinators
                         new GameObject("TA Replay Recorder").AddComponent<ReplayRecorder>();
                     }
 
-                    // If Client.CurrentMatch is not set, this is a Qualifier play
-                    if (Client.CurrentMatch != null)
+                    // If Client.CurrentMatch is not set and the room is not open, this is a Qualifier play.
+                    // A song started from the room gets its score monitor even when we never learned of the
+                    // match: live scores then go to every coordinator in the tournament
+                    if (Client.CurrentMatch != null || Client.InRoom)
                     {
                         // Add the score monitor so coordinators and overlays can see realtime score updates
                         if (ScoreMonitor.Instance == null)
                         {
                             ScoreMonitor.Client = Client;
                             ScoreMonitor.Tournament = Client.StateManager.GetTournament(Client.SelectedTournament);
-                            ScoreMonitor.Match = Client.StateManager.GetMatch(Client.SelectedTournament, Client.CurrentMatch);
+                            ScoreMonitor.Match = string.IsNullOrEmpty(Client.CurrentMatch)
+                                ? null
+                                : Client.StateManager.GetMatch(Client.SelectedTournament, Client.CurrentMatch);
                             new GameObject("ScoreMonitor").AddComponent<ScoreMonitor>();
                         }
 
@@ -119,8 +124,10 @@ namespace TournamentAssistant.UI.FlowCoordinators
                         {
                             FloatingScoreScreen.Client = Client;
                             FloatingScoreScreen.Tournament = Client.StateManager.GetTournament(Client.SelectedTournament);
-                            FloatingScoreScreen.Match = Client.StateManager.GetMatch(Client.SelectedTournament, Client.CurrentMatch);
-                            new GameObject("FloatingScoreScreen").AddComponent<FloatingScoreScreen>();
+                            FloatingScoreScreen.Match = string.IsNullOrEmpty(Client.CurrentMatch)
+                                ? null
+                                : Client.StateManager.GetMatch(Client.SelectedTournament, Client.CurrentMatch);
+                            if (FloatingScoreScreen.Match != null) new GameObject("FloatingScoreScreen").AddComponent<FloatingScoreScreen>();
 
                             Plugin.UseFloatingScoreboard = false;
                         }
@@ -184,7 +191,7 @@ namespace TournamentAssistant.UI.FlowCoordinators
         {
             if (scene.name == "GameCore")
             {
-                if ((Client?.Connected ?? false) && Client.SelectedTournament != null)
+                if (Client != null && Client.SelectedTournament != null)
                 {
                     AntiFail.AllowFail = true;
                     AntiPause.AllowPause = true;
@@ -284,6 +291,7 @@ namespace TournamentAssistant.UI.FlowCoordinators
                 Client = new PluginClient(Server.Address, Server.Port);
                 Client.SetPluginList(Plugin.GetPluginList());
                 Client.SetAuthToken(TAAuthLibraryWrapper.GetToken(username, userId));
+                Client.TokenSource = () => TAAuthLibraryWrapper.GetToken(username, userId);
                 _didCreateClient = true;
             }
             Client.ConnectedToServer += Client_ConnectedToServer;
