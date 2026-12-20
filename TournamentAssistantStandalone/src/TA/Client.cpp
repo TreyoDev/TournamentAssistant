@@ -11,6 +11,7 @@
 #include "bsml/shared/BSML/MainThreadScheduler.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -450,6 +451,19 @@ namespace TA {
             return std::filesystem::path(path).filename().string();
         }
 
+        // This build's name. It goes out in the mod list as "TA-MSU/<build>": a coordinator that knows the build
+        // can tell who runs it, and only then uses what the stock mod does not have
+        constexpr char const* kMsuBuild = "1.5.0-msu2";
+        constexpr char const* kMsuModPrefix = "TA-MSU/";
+        // A coordinator's control message is a prompt request with this title: answered, never shown
+        constexpr char const* kControlTitle = "msu:ctl";
+
+        bool sameIgnoringCase(std::string const& a, std::string const& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
+                return std::tolower(x) == std::tolower(y);
+            });
+        }
+
         std::vector<std::string> collectModList() {
             std::vector<std::string> mods;
             std::set<std::string> seen;
@@ -459,6 +473,9 @@ namespace TA {
                 seen.insert(value);
                 mods.push_back(std::move(value));
             };
+
+            // This build, for a coordinator that knows it (see handleControl)
+            add(std::string(kMsuModPrefix) + kMsuBuild);
 
             for (auto const& fallback : kModList) add(std::string("configured:") + fallback);
 
@@ -508,6 +525,7 @@ namespace TA {
     }
 
     void Client::connect() {
+        std::scoped_lock lifecycle(lifecycleMutex_);
         PaperLogger.info("Client::connect requested connected={} connecting={} socketFd={}", connected_.load(), connecting_.load(), socketFd_);
         if (connected_ || connecting_) {
             PaperLogger.info("Client::connect ignored because connection is already active or pending");
@@ -515,6 +533,7 @@ namespace TA {
         }
         stop_ = false;
         connecting_ = true;
+        signInRejected_ = false;
         setStatus("Connecting to TournamentAssistant...");
         if (connectThread_.joinable()) connectThread_.join();
         if (receiveThread_.joinable()) receiveThread_.join();
@@ -530,6 +549,8 @@ namespace TA {
     void Client::disconnect() {
         PaperLogger.info("Client::disconnect requested socketFd={} connected={} connecting={}", socketFd_, connected_.load(), connecting_.load());
         stop_ = true;
+        ++generation_; // a reconnect in progress is not ours to finish anymore
+        std::scoped_lock lifecycle(lifecycleMutex_);
         connected_ = false;
         connecting_ = false;
         sendQueueCondition_.notify_all();
@@ -564,6 +585,7 @@ namespace TA {
             remainingAttempts_.clear();
             downloadRequests_.clear();
             downloadStatesByLevel_.clear();
+            // (a song result that is still waiting is kept: it is sent if the same tournament is joined again)
         }
         clearBeatKhanaGameToken();
         setStatus("Disconnected");
@@ -1131,14 +1153,31 @@ namespace TA {
             // The server dropped us, rather than us calling disconnect(). Drop the session like disconnect() does,
             // or the room stays up with a stale match, the back button locked and no Reconnect button.
             // An active song is left alone so the map being played isn't pulled out from under the player
+            std::string tournamentId;
+            std::string teamId;
             {
                 std::scoped_lock lock(mutex_);
+                tournamentId = selectedTournamentId_;
+                if (auto* user = findSelfLocked()) teamId = user->teamId;
                 PaperLogger.info("Clearing TA client session state after server disconnect");
                 state_ = State{};
                 selectedTournamentId_.clear();
                 activePrompt_.reset();
+                // A result written just before the connection died may not have arrived: it goes again
+                // (where a coordinator confirms results, an unconfirmed one is kept whatever its age)
+                if (pendingResult_ && pendingResultSent_ &&
+                    confirmingTournamentId_ != pendingResult_->push.songFinished.tournamentId &&
+                    std::chrono::steady_clock::now() - pendingResultAt_ > std::chrono::seconds(20)) {
+                    pendingResult_.reset();
+                }
             }
-            setStatus("Server disconnected");
+            if (!tournamentId.empty() && !signInRejected_) {
+                // We were in a tournament: get back in by ourselves. Match day is not the time to find out
+                // a player has been sitting on "Server disconnected"
+                startReconnect(std::move(tournamentId), std::move(teamId));
+            } else if (!signInRejected_) {
+                setStatus("Server disconnected");
+            }
         }
         PaperLogger.info("receiveLoop stopped stop={}", stop_.load());
     }
@@ -1221,6 +1260,20 @@ namespace TA {
                 PaperLogger.info("ModifyGameplay command received modifier={}", int(packet.command.modifier));
                 TA::MidPlayModifiers::toggle(packet.command.modifier);
             } else if (packet.command.kind == CommandKind::PlaySong) {
+                {
+                    // Who and where we are as the song starts: its result goes out under these whatever
+                    // happens to the connection or the match while we play
+                    std::scoped_lock lock(mutex_);
+                    songPlayer_.reset();
+                    songMatchId_.clear();
+                    songTournamentId_ = selectedTournamentId_;
+                    if (auto* user = findSelfLocked()) songPlayer_ = *user;
+                    if (auto* tournament = findTournamentLocked(selectedTournamentId_)) {
+                        for (auto const& match : tournament->matches) {
+                            if (std::find(match.associatedUsers.begin(), match.associatedUsers.end(), selfGuid_) != match.associatedUsers.end()) songMatchId_ = match.guid;
+                        }
+                    }
+                }
                 setLocalPlayState(PlayState::InGame);
                 {
                     std::scoped_lock lock(mutex_);
@@ -1232,11 +1285,13 @@ namespace TA {
                         std::scoped_lock lock(mutex_);
                         activeSong_.reset();
                     }
-                    setLocalPlayState(PlayState::InMenu);
+                    // Back in the room, ready for the next map (the PC plugin says the same after a song)
+                    setLocalPlayState(inTournament() ? PlayState::WaitingForCoordinator : PlayState::InMenu);
                     notifyUi();
                 }, true);
             } else if (packet.command.kind == CommandKind::DiscordAuthorize) {
                 PaperLogger.warn("Server requested Discord authorization; BeatKhana game token was not accepted. Payload='{}'", packet.command.discordAuthorize);
+                signInRejected_ = true;
                 connected_ = false;
                 connecting_ = false;
                 sendQueueCondition_.notify_all();
@@ -1257,7 +1312,15 @@ namespace TA {
                 auto requester = packet.from;
                 auto requestId = packet.id;
                 auto levelId = packet.request.levelId;
+                {
+                    std::scoped_lock lock(mutex_);
+                    loadedLevelId_.clear();
+                }
                 Song::ensureDownloaded(levelId, packet.request.customHostUrl, [this, requester, requestId, levelId](bool success, std::string message) {
+                    if (success) {
+                        std::scoped_lock lock(mutex_);
+                        loadedLevelId_ = levelId;
+                    }
                     setLocalDownloadState(success ? DownloadState::Downloaded : DownloadState::DownloadError);
                     sendLoadSongResponse(requester, requestId, levelId, success, message);
                 });
@@ -1276,6 +1339,8 @@ namespace TA {
                 }
                 TA::StreamSync::setImage(packet.request.data);
                 sendPreloadImageResponse(requester, requestId, fileId, true, "");
+            } else if (packet.request.kind == RequestKind::ShowPrompt && packet.request.prompt.title == kControlTitle) {
+                handleControl(packet);
             } else if (packet.request.kind == RequestKind::ShowPrompt) {
                 PaperLogger.info("ShowPrompt request title='{}' options={}", packet.request.prompt.title, packet.request.prompt.options.size());
                 {
@@ -1437,9 +1502,184 @@ namespace TA {
                 selfGuid_ = response.selfGuid;
                 status_ = "Connected to tournament. Waiting for coordinator to create match.";
             }
-            setLocalPlayState(PlayState::WaitingForCoordinator);
+            setLocalPlayState(activeSong().has_value() ? PlayState::InGame : PlayState::WaitingForCoordinator);
+            flushPendingResult();
             notifyUi();
         }).detach();
+    }
+
+    void Client::startReconnect(std::string tournamentId, std::string teamId) {
+        if (reconnecting_.exchange(true)) return;
+        auto generation = generation_.load();
+        PaperLogger.warn("Lost the server while in tournament '{}'; reconnecting", tournamentId);
+        setStatus("Connection lost. Reconnecting...");
+        // Its own thread: this is called from the receive thread, which connect() joins
+        std::thread([this, generation, tournamentId = std::move(tournamentId), teamId = std::move(teamId)]() mutable {
+            reconnectWorker(generation, std::move(tournamentId), std::move(teamId));
+        }).detach();
+    }
+
+    void Client::reconnectWorker(uint64_t generation, std::string tournamentId, std::string teamId) {
+        using clock = std::chrono::steady_clock;
+        auto giveUpAt = clock::now() + std::chrono::seconds(180);
+        auto abandoned = [&] { return generation_.load() != generation; };
+        bool back = false;
+
+        for (int attempt = 1; clock::now() < giveUpAt && !abandoned(); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(attempt, 5) * 1000));
+            if (abandoned()) break;
+            if (signInRejected_) break;
+
+            // (if the player pressed Reconnect meanwhile, connect() does nothing and we wait on theirs)
+            if (!connected_) connect();
+            while (connecting_ && !abandoned()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (abandoned()) break;
+            if (!connected_) {
+                PaperLogger.warn("Reconnect attempt {} failed", attempt);
+                setStatus("Connection lost. Reconnecting...");
+                continue;
+            }
+
+            {
+                // Already back in (the player was quicker)
+                std::scoped_lock lock(mutex_);
+                if (selectedTournamentId_ == tournamentId) { back = true; break; }
+            }
+
+            Request request;
+            request.kind = RequestKind::Join;
+            request.tournamentId = tournamentId;
+            request.modList = collectModList();
+            auto future = sendRequest(request);
+            if (future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+                PaperLogger.error("Rejoin timed out for '{}'", tournamentId);
+                continue;
+            }
+            auto response = future.get();
+            if (abandoned()) break;
+            if (!isSuccess(response)) {
+                if (!connected_) continue; // the connection went again before the answer came
+                PaperLogger.error("Rejoin refused for '{}': {}", tournamentId, response.message);
+                setStatus(response.message.empty() ? "Failed to join tournament" : response.message);
+                break; // the tournament is gone or we may not join it: trying again changes nothing
+            }
+
+            {
+                std::scoped_lock lock(mutex_);
+                if (!response.state.tournaments.empty()) state_ = response.state;
+                selectedTournamentId_ = response.tournamentId.empty() ? tournamentId : response.tournamentId;
+                selfGuid_ = response.selfGuid;
+                status_ = "Reconnected. Waiting for coordinator.";
+                if (auto* user = findSelfLocked()) {
+                    if (!teamId.empty()) user->teamId = teamId;
+                }
+            }
+            back = true;
+            break;
+        }
+
+        reconnecting_ = false;
+        if (abandoned()) return;
+
+        if (back) {
+            PaperLogger.info("Reconnected and back in tournament '{}'", tournamentId);
+            // Say where we are: the server knows us as a new user
+            setLocalPlayState(activeSong().has_value() ? PlayState::InGame : PlayState::WaitingForCoordinator);
+            flushPendingResult();
+            notifyUi();
+        } else if (!connected_) {
+            setStatus("Server disconnected");
+        }
+    }
+
+    // Short text commands from a coordinator that knows this build, carried in a prompt request. It only sends
+    // them to games whose mod list names the build; a stock coordinator sends none, and nothing changes then.
+    //
+    //   hello               -> our build. From then on results in this tournament are confirmed
+    //   ack <level> <score> -> ok. That result has arrived and is not sent again
+    //   ready? <level>      -> ready, or wait:<why>. Whether a song started now would start at once
+    void Client::handleControl(Packet const& packet) {
+        std::istringstream words(packet.request.prompt.text);
+        std::string command, first, second;
+        words >> command >> first >> second;
+
+        std::string answer = "?";
+        if (command == "hello") {
+            std::scoped_lock lock(mutex_);
+            confirmingTournamentId_ = selectedTournamentId_;
+            answer = kMsuBuild;
+        } else if (command == "ack") {
+            std::scoped_lock lock(mutex_);
+            if (pendingResult_ && sameIgnoringCase(pendingResult_->push.songFinished.beatmap.levelId, first) &&
+                std::to_string(pendingResult_->push.songFinished.score) == second) {
+                pendingResult_.reset();
+                answer = "ok";
+            } else {
+                answer = "unknown";
+            }
+        } else if (command == "ready?") {
+            bool inSong = activeSong().has_value();
+            std::scoped_lock lock(mutex_);
+            if (inSong) answer = "wait:still in a song";
+            else if (selectedTournamentId_.empty()) answer = "wait:not in the tournament";
+            else if (reconnecting_) answer = "wait:reconnecting";
+            else if (!first.empty() && !sameIgnoringCase(loadedLevelId_, first)) answer = "wait:the map has not finished loading";
+            else answer = "ready";
+        }
+        PaperLogger.info("Control message '{}' -> '{}'", packet.request.prompt.text, answer);
+
+        Response response;
+        response.kind = ResponseKind::ShowPrompt;
+        response.type = ResponseType::Success;
+        response.respondingToPacketId = packet.id;
+        response.promptValue = std::move(answer);
+
+        Packet reply;
+        reply.kind = PacketKind::ForwardingPacket;
+        reply.request.forwardTo = {packet.from};
+        reply.response = std::move(response);
+        sendPacket(reply);
+    }
+
+    // Where a coordinator confirms results, written is not taken for arrived: the result goes out again every
+    // few seconds until the coordinator says it has it (handleControl takes it off then)
+    void Client::confirmWorker(uint64_t serial) {
+        auto const giveUpAt = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+        for (int sends = 1; sends < 20 && std::chrono::steady_clock::now() < giveUpAt && !stop_;) {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            std::optional<Packet> packet;
+            {
+                std::scoped_lock lock(mutex_);
+                // confirmed, or a newer result has taken its place
+                if (!pendingResult_ || resultSerial_ != serial) return;
+                if (!connected_ || reconnecting_ || pendingResult_->push.songFinished.tournamentId != selectedTournamentId_) continue;
+                packet = *pendingResult_;
+                pendingResultSent_ = true;
+                pendingResultAt_ = std::chrono::steady_clock::now();
+            }
+            sends++;
+            PaperLogger.warn("Song result (score {}) not confirmed yet, sending it again (send {})", packet->push.songFinished.score, sends);
+            sendPacket(*packet);
+        }
+    }
+
+    void Client::flushPendingResult() {
+        std::optional<Packet> packet;
+        {
+            std::scoped_lock lock(mutex_);
+            if (!pendingResult_) return;
+            // Only into the tournament it was played in, and not a stale one
+            if (pendingResult_->push.songFinished.tournamentId != selectedTournamentId_ ||
+                std::chrono::steady_clock::now() - pendingResultAt_ > std::chrono::seconds(300)) {
+                pendingResult_.reset();
+                return;
+            }
+            packet = *pendingResult_;
+            pendingResultSent_ = true;
+            pendingResultAt_ = std::chrono::steady_clock::now();
+        }
+        PaperLogger.warn("Sending the song result (score {}) after reconnecting", packet->push.songFinished.score);
+        sendPacket(*packet);
     }
 
     void Client::setLocalPlayState(PlayState playState) {
@@ -1990,6 +2230,8 @@ namespace TA {
         std::vector<std::string> audience;
         {
             std::scoped_lock lock(mutex_);
+            // Under who we were when the song started: that is who the coordinator is watching
+            if (songPlayer_ && !songPlayer_->guid.empty()) score.userGuid = songPlayer_->guid;
             if (score.userGuid.empty()) score.userGuid = selfGuid_;
             auto* tournament = findTournamentLocked(selectedTournamentId_);
             if (!tournament) {
@@ -2000,16 +2242,24 @@ namespace TA {
             auto match = std::find_if(tournament->matches.begin(), tournament->matches.end(), [&](Match const& item) {
                 return std::find(item.associatedUsers.begin(), item.associatedUsers.end(), selfGuid_) != item.associatedUsers.end();
             });
-            if (match == tournament->matches.end()) {
-                PaperLogger.warn("sendRealtimeScore ignored: no current match for user '{}'", selfGuid_);
-                return;
+            if (match == tournament->matches.end() && !songMatchId_.empty()) {
+                match = std::find_if(tournament->matches.begin(), tournament->matches.end(), [&](Match const& item) { return item.guid == songMatchId_; });
             }
 
-            for (auto const& associatedUser : match->associatedUsers) {
-                auto user = std::find_if(tournament->users.begin(), tournament->users.end(), [&](User const& item) {
-                    return item.guid == associatedUser;
-                });
-                if (user != tournament->users.end() && user->clientType != 0) audience.push_back(associatedUser);
+            if (match != tournament->matches.end()) {
+                for (auto const& associatedUser : match->associatedUsers) {
+                    auto user = std::find_if(tournament->users.begin(), tournament->users.end(), [&](User const& item) {
+                        return item.guid == associatedUser;
+                    });
+                    if (user != tournament->users.end() && user->clientType != 0) audience.push_back(associatedUser);
+                }
+            }
+            if (audience.empty()) {
+                // No match we know of (we were dropped from it by a reconnect, or never heard of it): everyone
+                // in the tournament who is not a player. A coordinator must still see the score
+                for (auto const& user : tournament->users) {
+                    if (user.clientType != 0) audience.push_back(user.guid);
+                }
             }
         }
         if (audience.empty()) {
@@ -2051,6 +2301,18 @@ namespace TA {
                 if (match != tournament->matches.end()) songFinished.matchId = match->guid;
             }
             activeQualifier = activeQualifier_.has_value();
+
+            // A song the coordinator started is reported as the player and in the match it was started for,
+            // also when the connection dropped meanwhile (no tournament selected right now) or came back
+            // (we have a new id and are in no match)
+            if (!activeQualifier && songPlayer_) {
+                songFinished.player = *songPlayer_;
+                if (!songTournamentId_.empty()) songFinished.tournamentId = songTournamentId_;
+                if (!songMatchId_.empty()) songFinished.matchId = songMatchId_;
+            }
+            songPlayer_.reset();
+            songMatchId_.clear();
+            songTournamentId_.clear();
         }
         PaperLogger.info(
             "sendSongFinished resolved tournament='{}' match='{}' playerGuid='{}' playerPlatformId='{}' activeQualifier={}",
@@ -2070,7 +2332,23 @@ namespace TA {
         packet.kind = PacketKind::Push;
         packet.push.kind = PushKind::SongFinished;
         packet.push.songFinished = std::move(songFinished);
-        sendPacket(packet);
+        {
+            // Kept until it is sure to have arrived: with the connection down it goes out when we are back
+            // in the tournament, and one written just before the connection died goes out again
+            std::scoped_lock lock(mutex_);
+            pendingResult_ = packet;
+            pendingResultSent_ = connected_.load();
+            pendingResultAt_ = std::chrono::steady_clock::now();
+            auto serial = ++resultSerial_;
+            if (confirmingTournamentId_ == packet.push.songFinished.tournamentId) {
+                std::thread([this, serial] { confirmWorker(serial); }).detach();
+            }
+        }
+        if (connected_) {
+            sendPacket(packet);
+        } else {
+            PaperLogger.warn("Song result (score {}) is waiting for the connection to come back", packet.push.songFinished.score);
+        }
 
         std::optional<std::tuple<std::string, std::string, std::string, Map>> qualifier;
         std::optional<User> self;
