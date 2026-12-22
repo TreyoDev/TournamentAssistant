@@ -3,6 +3,7 @@ using BS_Utils.Gameplay;
 using HMUI;
 using IPA.Utilities.Async;
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using TournamentAssistant.Behaviors;
 using TournamentAssistant.Interop;
@@ -104,6 +105,8 @@ namespace TournamentAssistant.UI.FlowCoordinators
                         new GameObject("TA Replay Recorder").AddComponent<ReplayRecorder>();
                     }
 
+                    if (ReplayStreamer.Instance != null || ReplayRecorder.Instance != null) WatchLevelEnd();
+
                     // If Client.CurrentMatch is not set and the room is not open, this is a Qualifier play.
                     // A song started from the room gets its score monitor even when we never learned of the
                     // match: live scores then go to every coordinator in the tournament
@@ -187,10 +190,43 @@ namespace TournamentAssistant.UI.FlowCoordinators
             }
         }
 
+        // The song's own end, while GameCore is still there. The callback the song was started with comes only after
+        // GameCore is gone, and with it the streamer and the recorder: every recording then ended as incomplete, without
+        // a final score, and every stream as aborted
+        private static StandardLevelScenesTransitionSetupDataSO _watchedLevel;
+
+        private static void WatchLevelEnd()
+        {
+            StopWatchingLevelEnd();
+            _watchedLevel = Resources.FindObjectsOfTypeAll<StandardLevelScenesTransitionSetupDataSO>().FirstOrDefault();
+            if (_watchedLevel != null) _watchedLevel.didFinishEvent += LevelDidEnd;
+        }
+
+        private static void StopWatchingLevelEnd()
+        {
+            if (_watchedLevel != null) _watchedLevel.didFinishEvent -= LevelDidEnd;
+            _watchedLevel = null;
+        }
+
+        private static void LevelDidEnd(StandardLevelScenesTransitionSetupDataSO _, LevelCompletionResults results)
+        {
+            try
+            {
+                ReplayStreamer.Complete(results);
+                ReplayRecorder.Complete(results);
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"Could not finish the replay: {e.Message}");
+            }
+        }
+
         private void OnSceneUnloaded(Scene scene)
         {
             if (scene.name == "GameCore")
             {
+                StopWatchingLevelEnd();
+
                 if (Client != null && Client.SelectedTournament != null)
                 {
                     AntiFail.AllowFail = true;
