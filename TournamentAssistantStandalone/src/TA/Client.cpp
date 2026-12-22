@@ -1260,6 +1260,8 @@ namespace TA {
                 PaperLogger.info("ModifyGameplay command received modifier={}", int(packet.command.modifier));
                 TA::MidPlayModifiers::toggle(packet.command.modifier);
             } else if (packet.command.kind == CommandKind::PlaySong) {
+                TA::StreamSync::expect();
+                uint64_t serial;
                 {
                     // Who and where we are as the song starts: its result goes out under these whatever
                     // happens to the connection or the match while we play
@@ -1274,21 +1276,29 @@ namespace TA {
                         }
                     }
                 }
-                setLocalPlayState(PlayState::InGame);
                 {
                     std::scoped_lock lock(mutex_);
                     activeSong_ = packet.command.playSong;
+                    serial = ++playSerial_;
                 }
                 notifyUi();
-                Song::playSong(packet.command.playSong, [this](TA::Song::PlayResult const&) {
+                Song::playSong(packet.command.playSong, [this, serial](TA::Song::PlayResult const&) {
                     {
                         std::scoped_lock lock(mutex_);
+                        if (serial != playSerial_) return;
                         activeSong_.reset();
                     }
                     // Back in the room, ready for the next map (the PC plugin says the same after a song)
                     setLocalPlayState(inTournament() ? PlayState::WaitingForCoordinator : PlayState::InMenu);
                     notifyUi();
-                }, true);
+                }, true, [this, serial] {
+                    // Only now: the coordinator lets a synced song go once everyone says they are in it
+                    {
+                        std::scoped_lock lock(mutex_);
+                        if (serial != playSerial_ || !activeSong_) return;
+                    }
+                    setLocalPlayState(PlayState::InGame);
+                });
             } else if (packet.command.kind == CommandKind::DiscordAuthorize) {
                 PaperLogger.warn("Server requested Discord authorization; BeatKhana game token was not accepted. Payload='{}'", packet.command.discordAuthorize);
                 signInRejected_ = true;
@@ -1312,16 +1322,20 @@ namespace TA {
                 auto requester = packet.from;
                 auto requestId = packet.id;
                 auto levelId = packet.request.levelId;
+                uint64_t serial;
                 {
                     std::scoped_lock lock(mutex_);
                     loadedLevelId_.clear();
+                    serial = ++loadSerial_;
                 }
-                Song::ensureDownloaded(levelId, packet.request.customHostUrl, [this, requester, requestId, levelId](bool success, std::string message) {
-                    if (success) {
+                Song::ensureDownloaded(levelId, packet.request.customHostUrl, [this, requester, requestId, levelId, serial](bool success, std::string message) {
+                    bool latest;
+                    {
                         std::scoped_lock lock(mutex_);
-                        loadedLevelId_ = levelId;
+                        latest = serial == loadSerial_;
+                        if (success && latest) loadedLevelId_ = levelId;
                     }
-                    setLocalDownloadState(success ? DownloadState::Downloaded : DownloadState::DownloadError);
+                    if (latest) setLocalDownloadState(success ? DownloadState::Downloaded : DownloadState::DownloadError);
                     sendLoadSongResponse(requester, requestId, levelId, success, message);
                 });
             } else if (packet.request.kind == RequestKind::PreloadImageForStreamSync) {

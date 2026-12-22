@@ -149,6 +149,9 @@ namespace TA {
         uint64_t resultSerial_ = 0;
         // The map the coordinator last had us load
         std::string loadedLevelId_;
+        // The latest load and play a coordinator asked for: an older one that ends later says nothing about now
+        uint64_t loadSerial_ = 0;
+        uint64_t playSerial_ = 0;
 
         int socketFd_ = -1;
         CURL* curl_ = nullptr;

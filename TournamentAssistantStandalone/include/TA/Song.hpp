@@ -23,6 +23,8 @@ namespace TA::Song {
         float endTime = 0.0f;
     };
 
+    // On the main thread, once the song is really there: playing, or held for a synced start
+    using PlayStartedCallback = std::function<void()>;
     using PlayFinishedCallback = std::function<void(PlayResult const& result)>;
 
     struct SongDetails {
@@ -45,6 +47,6 @@ namespace TA::Song {
     void requestDetails(GameplayParameters parameters);
     bool isDownloaded(std::string const& levelId);
     void ensureDownloaded(std::string levelId, std::string customHostUrl, DownloadCallback callback);
-    void playSong(GameplayParameters parameters, PlayFinishedCallback callback = nullptr, bool reportSongFinished = true);
+    void playSong(GameplayParameters parameters, PlayFinishedCallback callback = nullptr, bool reportSongFinished = true, PlayStartedCallback started = nullptr);
     void returnToMenu();
 }

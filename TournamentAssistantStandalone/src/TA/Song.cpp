@@ -5,6 +5,7 @@
 #include "TA/ReplayRecording.hpp"
 #include "TA/ReplayStreaming.hpp"
 #include "TA/MidPlayModifiers.hpp"
+#include "TA/Pending.hpp"
 #include "TA/RealtimeScore.hpp"
 #include "TA/StreamSync.hpp"
 #include "main.hpp"
@@ -160,15 +161,17 @@ namespace TA::Song {
                 return "https://cdn.beatsaver.com/" + hash + ".zip";
             }
 
+            // The version that was asked for: a map that was updated since has a newer one first, which is another level
             auto versions = document["versions"].GetArray();
-            if (versions.Empty() || !versions[0].HasMember("downloadURL")) {
-                PaperLogger.warn("BeatSaver metadata missing downloadURL for hash='{}', using CDN fallback", hash);
-                return "https://cdn.beatsaver.com/" + hash + ".zip";
+            for (auto const& version : versions) {
+                if (!version.IsObject() || !version.HasMember("hash") || !version["hash"].IsString() || !version.HasMember("downloadURL") || !version["downloadURL"].IsString()) continue;
+                if (toUpper(version["hash"].GetString()) != toUpper(hash)) continue;
+                auto url = std::string(version["downloadURL"].GetString());
+                PaperLogger.info("BeatSaver download URL resolved {}", url);
+                return url;
             }
-
-            auto url = std::string(versions[0]["downloadURL"].GetString());
-            PaperLogger.info("BeatSaver download URL resolved {}", url);
-            return url;
+            PaperLogger.warn("BeatSaver metadata has no download for hash='{}', using CDN fallback", hash);
+            return "https://cdn.beatsaver.com/" + hash + ".zip";
         }
 
         void parseBeatSaverDetails(GameplayParameters const& parameters, std::string const& response, SongDetails& details) {
@@ -377,7 +380,7 @@ namespace TA::Song {
             );
         }
 
-        void startLevel(GameplayParameters parameters, PlayFinishedCallback callback, bool reportSongFinished) {
+        void startLevel(GameplayParameters parameters, PlayFinishedCallback callback, bool reportSongFinished, PlayStartedCallback started) {
             PaperLogger.info("startLevel levelId='{}' characteristic='{}' difficulty={} disablePause={} attempts={}", parameters.beatmap.levelId, parameters.beatmap.characteristic.serializedName, parameters.beatmap.difficulty, parameters.disablePause, parameters.attempts);
             auto* level = getLevelById(parameters.beatmap.levelId);
             if (!level) {
@@ -554,9 +557,10 @@ namespace TA::Song {
             PaperLogger.info("StartStandardLevel returned");
             // streamsync takes priority if both are set
             if (parameters.useSync) {
-                TA::StreamSync::begin();
-            } else if (parameters.countdownMs > 0) {
-                TA::StreamSync::beginCountdown(parameters.countdownMs);
+                TA::StreamSync::begin(started);
+            } else {
+                if (parameters.countdownMs > 0) TA::StreamSync::beginCountdown(parameters.countdownMs);
+                if (started) started();
             }
         }
     }
@@ -618,7 +622,48 @@ namespace TA::Song {
         return getLevelById(levelId) != nullptr;
     }
 
-    static void downloadAndInstall(std::string levelId, std::string customHostUrl, DownloadCallback callback);
+    namespace {
+        // A map is downloaded once at a time, however often it is asked for meanwhile (Restart during a load)
+        TA::Shared<DownloadCallback> downloads;
+
+        void downloadDone(std::string const& levelId, bool success, std::string const& message) {
+            for (auto const& callback : downloads.take(toUpper(levelId))) callback(success, message);
+        }
+
+        // SongCore needs a moment to find a new map, and longer on a headset with many of them: 5 s was not always
+        // enough, and the map was then called a failed download. A refresh asked for during another one may miss the
+        // new folder, so it is asked for again when SongCore has come to rest without the map
+        constexpr float kFindMapEvery = 0.5f;
+        constexpr int kFindMapTries = 60;
+        constexpr int kRefreshAgainEvery = 10;
+
+        // main thread only
+        void findInstalled(std::string levelId, int attempt) {
+            if (getLevelById(levelId)) {
+                PaperLogger.info("SongCore has '{}' {}s after the download", levelId, attempt * kFindMapEvery);
+                downloadDone(levelId, true, "");
+                return;
+            }
+            if (attempt >= kFindMapTries) {
+                PaperLogger.error("SongCore did not find '{}' within {}s of the download", levelId, attempt * kFindMapEvery);
+                downloadDone(levelId, false, "Song refresh failed");
+                return;
+            }
+            if (attempt % kRefreshAgainEvery == 0 && (attempt == 0 || !SongCore::API::Loading::AreSongsRefreshing())) {
+                PaperLogger.info("Refreshing SongCore for '{}'", levelId);
+                SongCore::API::Loading::RefreshSongs(false);
+                SongCore::API::Loading::RefreshLevelPacks();
+            }
+            BSML::MainThreadScheduler::ScheduleAfterTime(kFindMapEvery, [levelId = std::move(levelId), attempt] {
+                findInstalled(levelId, attempt + 1);
+            });
+        }
+
+        // Counts up when the coordinator calls players back to the menu: a song still being prepared then is off
+        std::atomic<int> menuCalls{0};
+    }
+
+    static void downloadAndInstall(std::string levelId, std::string customHostUrl);
 
     void ensureDownloaded(std::string levelId, std::string customHostUrl, DownloadCallback callback) {
         PaperLogger.info("ensureDownloaded levelId='{}' customHost='{}'", levelId, customHostUrl);
@@ -630,12 +675,16 @@ namespace TA::Song {
                 if (callback) callback(true, "");
                 return;
             }
-            downloadAndInstall(std::move(levelId), std::move(customHostUrl), std::move(callback));
+            if (!downloads.join(toUpper(levelId), std::move(callback))) {
+                PaperLogger.info("ensureDownloaded already under way '{}'", levelId);
+                return;
+            }
+            downloadAndInstall(std::move(levelId), std::move(customHostUrl));
         });
     }
 
-    static void downloadAndInstall(std::string levelId, std::string customHostUrl, DownloadCallback callback) {
-        std::thread([levelId = std::move(levelId), customHostUrl = std::move(customHostUrl), callback = std::move(callback)] {
+    static void downloadAndInstall(std::string levelId, std::string customHostUrl) {
+        std::thread([levelId = std::move(levelId), customHostUrl = std::move(customHostUrl)] {
             PaperLogger.info("ensureDownloaded worker started levelId='{}'", levelId);
             auto hash = hashFromLevelId(levelId);
             auto url = beatSaverDownloadUrl(hash, customHostUrl);
@@ -643,7 +692,7 @@ namespace TA::Song {
             auto status = getUrl(url, zipBytes);
             if (status != 200 || zipBytes.empty()) {
                 PaperLogger.error("Download failed levelId='{}' url='{}' status={} bytes={}", levelId, url, status, zipBytes.size());
-                if (callback) callback(false, "Download failed");
+                downloadDone(levelId, false, "Download failed");
                 return;
             }
 
@@ -654,43 +703,39 @@ namespace TA::Song {
             auto zipStatus = zip_stream_extract(zipBytes.data(), zipBytes.length(), targetFolder.c_str(), +[](const char*, void*) -> int { return 0; }, &args);
             if (zipStatus != 0) {
                 PaperLogger.error("Zip extract failed levelId='{}' status={}", levelId, zipStatus);
-                if (callback) callback(false, "Zip extract failed");
+                downloadDone(levelId, false, "Zip extract failed");
                 return;
             }
 
-            BSML::MainThreadScheduler::Schedule([levelId, callback] {
-                PaperLogger.info("Refreshing SongCore after download '{}'", levelId);
-                SongCore::API::Loading::RefreshSongs(false);
-                SongCore::API::Loading::RefreshLevelPacks();
-                BSML::MainThreadScheduler::ScheduleAfterTime(5.0f, [levelId, callback] {
-                    PaperLogger.info("Checking SongCore refresh result '{}'", levelId);
-                    if (getLevelById(levelId)) {
-                        if (callback) callback(true, "");
-                    } else if (callback) {
-                        callback(false, "Song refresh failed");
-                    }
-                });
+            BSML::MainThreadScheduler::Schedule([levelId] {
+                findInstalled(levelId, 0);
             });
         }).detach();
     }
 
-    void playSong(GameplayParameters parameters, PlayFinishedCallback callback, bool reportSongFinished) {
+    void playSong(GameplayParameters parameters, PlayFinishedCallback callback, bool reportSongFinished, PlayStartedCallback started) {
         PaperLogger.info("playSong levelId='{}' reportSongFinished={} countdownMs={}", parameters.beatmap.levelId, reportSongFinished, parameters.countdownMs);
-        ensureDownloaded(parameters.beatmap.levelId, "", [parameters = std::move(parameters), callback = std::move(callback), reportSongFinished](bool success, std::string) {
+        ensureDownloaded(parameters.beatmap.levelId, "", [parameters = std::move(parameters), callback = std::move(callback), reportSongFinished, started = std::move(started), calls = menuCalls.load()](bool success, std::string) {
             PaperLogger.info("playSong ensureDownloaded callback levelId='{}' success={}", parameters.beatmap.levelId, success);
             if (!success) {
                 if (callback) callback(PlayResult{.completed = false});
                 return;
             }
-            BSML::MainThreadScheduler::Schedule([parameters, callback, reportSongFinished] {
+            BSML::MainThreadScheduler::Schedule([parameters, callback, reportSongFinished, started, calls] {
+                if (calls != menuCalls) {
+                    PaperLogger.info("playSong called off before it started levelId='{}'", parameters.beatmap.levelId);
+                    if (callback) callback(PlayResult{.completed = false});
+                    return;
+                }
                 PaperLogger.info("playSong scheduled startLevel levelId='{}'", parameters.beatmap.levelId);
-                startLevel(parameters, callback, reportSongFinished);
+                startLevel(parameters, callback, reportSongFinished, started);
             });
         });
     }
 
     void returnToMenu() {
         PaperLogger.info("returnToMenu requested");
+        menuCalls++;
         BSML::MainThreadScheduler::Schedule([] {
             PaperLogger.info("returnToMenu scheduled body entered");
             TA::StreamSync::clearImmediate();

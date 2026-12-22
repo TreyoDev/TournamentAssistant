@@ -1,6 +1,7 @@
 #include "TA/StreamSync.hpp"
 
 #include "TA/AntiPause.hpp"
+#include "TA/Pending.hpp"
 #include "main.hpp"
 
 #include "GlobalNamespace/PauseController.hpp"
@@ -39,6 +40,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace TA::StreamSync {
     namespace {
@@ -59,6 +61,13 @@ namespace TA::StreamSync {
         bool oldDifficultyActive = true;
         bool pauseMenuTextCaptured = false;
         bool active = false;
+        SyncGate gate;
+
+        // main thread only: tells the caller of begin() that the song is there, once
+        std::function<void()> startedCallback;
+        void reportStarted() {
+            if (auto callback = std::exchange(startedCallback, nullptr)) callback();
+        }
 
         // big maps can take a while to load, 0.25s * 160 = 40s
         constexpr int kMaxPauseAttempts = 160;
@@ -226,6 +235,7 @@ namespace TA::StreamSync {
                 active = false;
                 countdownMode = false;
                 countdownSession++;
+                startedCallback = nullptr;
                 restorePauseMenuText();
             }
             if (overlayTexture) {
@@ -489,10 +499,12 @@ namespace TA::StreamSync {
                 if (!active) return;
                 if (pauseGame()) {
                     if (countdownMode) startCountdownClock();
+                    reportStarted();
                 } else if (attempt < kMaxPauseAttempts) {
                     schedulePauseAttempt(attempt + 1);
                 } else if (!countdownMode) {
                     PaperLogger.warn("Streamsync could not pause the game after repeated attempts");
+                    reportStarted();
                 } else {
                     // never leave the player stuck: give back control rather than waiting forever
                     PaperLogger.warn("Countdown could not pause the game after repeated attempts; letting the song play");
@@ -506,10 +518,22 @@ namespace TA::StreamSync {
         }
     }
 
-    void begin() {
+    void expect() {
+        gate.reset();
+    }
+
+    void begin(std::function<void()> onStarted) {
+        if (!gate.hold()) {
+            PaperLogger.warn("Streamsync was already finished for this song, letting it play");
+            BSML::MainThreadScheduler::Schedule([onStarted = std::move(onStarted)] {
+                if (onStarted) onStarted();
+            });
+            return;
+        }
         PaperLogger.info("Streamsync begin");
         active = true;
-        BSML::MainThreadScheduler::Schedule([] {
+        BSML::MainThreadScheduler::Schedule([onStarted = std::move(onStarted)] {
+            startedCallback = onStarted;
             countdownMode = false;
             countdownSession++;
             antiPauseCaptured = false;
@@ -536,14 +560,24 @@ namespace TA::StreamSync {
     }
 
     void finish() {
+        if (!gate.release()) {
+            // Still loading (it is remembered then), or playing already: nothing to resume
+            PaperLogger.info("Streamsync finish: no song is held");
+            BSML::MainThreadScheduler::Schedule([] {
+                clearOnMain(false);
+            });
+            return;
+        }
         PaperLogger.info("Streamsync finish");
         active = false;
         BSML::MainThreadScheduler::Schedule([] {
+            reportStarted(); // (clearing forgets it)
             finishOnMain();
         });
     }
 
     void clear() {
+        gate.reset();
         BSML::MainThreadScheduler::Schedule([] {
             clearOnMain(true);
         });
